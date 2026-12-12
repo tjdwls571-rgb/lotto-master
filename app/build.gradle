@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.example.lottomaster'
+    namespace 'com.lottomaster.app'
     compileSdk 35
 
     defaultConfig {
-        applicationId 'com.example.lottomaster'
+        applicationId 'com.lottomaster.app'
         minSdk 23
         targetSdk 35
     }
