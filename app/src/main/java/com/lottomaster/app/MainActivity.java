@@ -123,33 +123,44 @@ public class MainActivity extends Activity {
     }
 
     private void fetchLatestAndStats() {
-        status.setText("동행복권 당첨 데이터를 조회하고 있습니다…");
+        status.setText("동행복권 최신 당첨 데이터를 조회하고 있습니다…");
         executor.execute(() -> {
             try {
-                int estimate = (int)ChronoUnit.WEEKS.between(LocalDate.of(2002,12,7), LocalDate.now()) + 1;
-                JSONObject latest = null;
-                int round = estimate + 2;
-                for (int i=0; i<8 && round>0; i++) {
-                    JSONObject obj = request(round);
-                    if (obj != null && "success".equalsIgnoreCase(obj.optString("returnValue"))) {
-                        latest = obj; break;
-                    }
-                    round--;
-                }
-                if (latest == null) throw new Exception("최신 회차 정보를 찾지 못했습니다.");
-                latestRound = latest.optInt("drwNo");
+                // 2026년 동행복권 사이트 개편으로 변경된 최신 회차 API 사용
+                JSONObject latest = requestLatest();
+                if (latest == null) throw new Exception("최신 회차 데이터가 비어 있습니다.");
+
+                latestRound = latest.optInt("ltEpsd");
                 winning = readNumbers(latest);
-                bonus = latest.optInt("bnusNo");
-                latestDate = latest.optString("drwNoDate");
+                bonus = latest.optInt("bnsWnNo");
+                String rawDate = latest.optString("ltRflYmd", "");
+                latestDate = rawDate.length() == 8
+                    ? rawDate.substring(0,4)+"-"+rawDate.substring(4,6)+"-"+rawDate.substring(6,8)
+                    : rawDate;
+                if (latestRound <= 0 || !validNumbers(winning) || bonus < 1 || bonus > 45) {
+                    throw new Exception("당첨번호 응답 형식이 올바르지 않습니다.");
+                }
+
                 frequencies.clear();
                 for (int n=1;n<=45;n++) frequencies.put(n,0);
-                int sample = Math.min(80, latestRound);
-                for (int r=latestRound; r>latestRound-sample; r--) {
-                    JSONObject obj = request(r);
-                    if (obj != null && "success".equalsIgnoreCase(obj.optString("returnValue"))) {
-                        for (int n: readNumbers(obj)) frequencies.put(n, frequencies.get(n)+1);
+                Set<Integer> countedRounds = new HashSet<>();
+                addRoundToStats(latest, countedRounds);
+
+                // 한 번에 최대 10회차씩 받아 최근 80회 통계를 구성합니다.
+                for (int offset=5; offset<80 && latestRound-offset>0; offset+=10) {
+                    try {
+                        JSONArray list = requestAround(latestRound-offset);
+                        for (int i=0;i<list.length();i++) {
+                            JSONObject item = list.optJSONObject(i);
+                            if (item != null) addRoundToStats(item, countedRounds);
+                        }
+                        Thread.sleep(600);
+                    } catch (Exception batchError) {
+                        // 최신 당첨번호 표시를 우선하고, 통계는 확보된 회차만으로 계산합니다.
                     }
                 }
+
+                final int sample = countedRounds.size();
                 runOnUiThread(() -> {
                     latestText.setText(latestRound+"회 ("+latestDate+")\n당첨번호: "+join(winning)+"  + 보너스 "+bonus);
                     statsText.setText(buildStats());
@@ -158,7 +169,7 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    latestText.setText("당첨 데이터 조회에 실패했습니다.\n인터넷 연결 후 앱을 다시 실행해 주세요.");
+                    latestText.setText("당첨 데이터 조회에 실패했습니다.\n잠시 후 다시 시도해 주세요.");
                     statsText.setText("통계 데이터를 불러오지 못했습니다.");
                     status.setText("조회 오류: "+e.getMessage());
                 });
@@ -166,27 +177,74 @@ public class MainActivity extends Activity {
         });
     }
 
-    private JSONObject request(int round) {
-        HttpURLConnection c = null;
+    private JSONObject requestLatest() throws Exception {
+        JSONArray list = requestJsonList("https://www.dhlottery.co.kr/lt645/selectPstLt645Info.do");
+        if (list.length() == 0) throw new Exception("동행복권 최신 회차가 아직 공개되지 않았습니다.");
+        return list.optJSONObject(0);
+    }
+
+    private JSONArray requestAround(int round) throws Exception {
+        String address = "https://www.dhlottery.co.kr/lt645/selectPstLt645InfoNew.do"
+            + "?srchDir=center&srchLtEpsd=" + round;
+        return requestJsonList(address);
+    }
+
+    private JSONArray requestJsonList(String address) throws Exception {
+        HttpURLConnection connection = null;
         try {
-            URL url = new URL("https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo="+round);
-            c = (HttpURLConnection)url.openConnection();
-            c.setRequestMethod("GET");
-            c.setConnectTimeout(7000);
-            c.setReadTimeout(7000);
-            c.setRequestProperty("User-Agent","Mozilla/5.0");
-            BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(),"UTF-8"));
-            StringBuilder s = new StringBuilder(); String line;
-            while ((line=br.readLine())!=null) s.append(line);
-            br.close();
-            return new JSONObject(s.toString());
-        } catch(Exception e) { return null; }
-        finally { if(c!=null) c.disconnect(); }
+            URL url = new URL(address);
+            connection = (HttpURLConnection) url.openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(10000);
+            connection.setReadTimeout(10000);
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+            connection.setRequestProperty("Referer", "https://www.dhlottery.co.kr/lt645/result");
+            connection.setRequestProperty("Accept", "application/json, text/plain, */*");
+
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) throw new Exception("동행복권 서버 응답 코드: "+code);
+            String contentType = connection.getContentType();
+            if (contentType != null && !contentType.toLowerCase(Locale.ROOT).contains("json")) {
+                throw new Exception("동행복권에서 JSON이 아닌 응답을 받았습니다. 잠시 후 다시 시도해 주세요.");
+            }
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), "UTF-8"));
+            StringBuilder body = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) body.append(line);
+            reader.close();
+
+            JSONObject response = new JSONObject(body.toString());
+            JSONObject data = response.optJSONObject("data");
+            if (data == null) throw new Exception("당첨 데이터 항목(data)이 없습니다.");
+            JSONArray list = data.optJSONArray("list");
+            if (list == null) throw new Exception("당첨 데이터 목록(list)이 없습니다.");
+            return list;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private void addRoundToStats(JSONObject item, Set<Integer> countedRounds) {
+        int round = item.optInt("ltEpsd");
+        if (round <= 0 || round > latestRound || !countedRounds.add(round)) return;
+        for (int n : readNumbers(item)) {
+            if (n >= 1 && n <= 45) frequencies.put(n, frequencies.get(n) + 1);
+        }
+    }
+
+    private boolean validNumbers(int[] numbers) {
+        if (numbers == null || numbers.length != 6) return false;
+        Set<Integer> unique = new HashSet<>();
+        for (int n : numbers) {
+            if (n < 1 || n > 45 || !unique.add(n)) return false;
+        }
+        return true;
     }
 
     private int[] readNumbers(JSONObject o) {
-        return new int[]{o.optInt("drwtNo1"),o.optInt("drwtNo2"),o.optInt("drwtNo3"),
-            o.optInt("drwtNo4"),o.optInt("drwtNo5"),o.optInt("drwtNo6")};
+        return new int[]{o.optInt("tm1WnNo"),o.optInt("tm2WnNo"),o.optInt("tm3WnNo"),
+            o.optInt("tm4WnNo"),o.optInt("tm5WnNo"),o.optInt("tm6WnNo")};
     }
 
     private void generate(boolean ai) { generateMany(ai,1); }
